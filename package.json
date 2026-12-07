@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"とらのリバーシ オンラインたいせん用 WebSocket サーバー（第1段階：プライベート部屋だけの最小版）","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"tora-reversi-server","scripts":{"start":"node server.js","test":"node test/flow-test.js && node test/disconnect-test.js"},"version":"0.1.0"}

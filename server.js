@@ -1,0 +1,530 @@
+'use strict';
+/**
+ * とらのリバーシ オンラインたいせん用 WebSocket サーバー v0.1
+ * 第1段階：プライベート部屋だけの最小版
+ * 仕様：~/workspace/tora-reversi/オンライン設計書_v0.1.md
+ *
+ * 起動：node server.js （PORT / ROOM_TTL_MS / RECONNECT_GRACE_MS は環境変数で変更可）
+ * 通信：JSON 形式の WebSocket メッセージ。プロトコルは README.md を見ること。
+ */
+const http = require('http');
+const { randomUUID } = require('crypto');
+const WebSocket = require('ws');
+
+const PORT = Number(process.env.PORT || 3000);
+// 部屋の有効期限（待機中のみ。対戦中は解散しない）。既定10分。
+const ROOM_TTL_MS = Number(process.env.ROOM_TTL_MS || 10 * 60 * 1000);
+// 再接続の猶予。既定15秒。
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS || 15 * 1000);
+const TIME_LIMITS = [30, 60, 90, 120];
+const PHRASES = ['よろしく！', 'ありがとう！', 'すごい！', 'もういちど！'];
+
+/* ===== リバーシのルール（サーバー側で独立して実装） ===== */
+const EMPTY = 0, BLACK = 1, WHITE = 2;
+const DIRS = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
+function opponent(color) { return color === BLACK ? WHITE : BLACK; }
+function initialBoard() {
+  const b = new Array(64).fill(EMPTY);
+  b[27] = WHITE; b[28] = BLACK; b[35] = BLACK; b[36] = WHITE;
+  return b;
+}
+function inBoard(r, c) { return r >= 0 && r < 8 && c >= 0 && c < 8; }
+function flipsFor(board, idx, color) {
+  if (board[idx] !== EMPTY) return [];
+  const r = Math.floor(idx / 8), c = idx % 8, opp = opponent(color);
+  const all = [];
+  for (const [dr, dc] of DIRS) {
+    const line = [];
+    let nr = r + dr, nc = c + dc;
+    while (inBoard(nr, nc) && board[nr * 8 + nc] === opp) {
+      line.push(nr * 8 + nc); nr += dr; nc += dc;
+    }
+    if (line.length && inBoard(nr, nc) && board[nr * 8 + nc] === color) all.push(...line);
+  }
+  return all;
+}
+function legalMoves(board, color) {
+  const moves = [];
+  for (let i = 0; i < 64; i++) {
+    if (board[i] === EMPTY) {
+      const f = flipsFor(board, i, color);
+      if (f.length) moves.push({ idx: i, flips: f });
+    }
+  }
+  return moves;
+}
+function applyMove(board, move, color) {
+  const next = board.slice();
+  next[move.idx] = color;
+  for (const i of move.flips) next[i] = color;
+  return next;
+}
+function countStones(board) {
+  let black = 0, white = 0;
+  for (const v of board) { if (v === BLACK) black++; else if (v === WHITE) white++; }
+  return { black, white, empty: 64 - black - white };
+}
+
+/* ===== 状態 ===== */
+// rooms: code -> room
+const rooms = new Map();
+// clientsById: clientId -> client（再接続のために残す）
+const clientsById = new Map();
+// ws -> client
+const clientsByWs = new Map();
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+function send(ws, obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify(obj)); } catch (e) { /* 送れなければ無視 */ }
+  }
+}
+function otherSeat(seat) { return seat === 'host' ? 'guest' : 'host'; }
+function seatWs(room, seat) { return seat === 'host' ? room.hostWs : room.guestWs; }
+function seatClientId(room, seat) { return seat === 'host' ? room.host : room.guest; }
+function seatColor(room, seat) { return seat === room.blackSeat ? BLACK : WHITE; }
+function colorSeat(room, color) { return color === BLACK ? room.blackSeat : otherSeat(room.blackSeat); }
+
+function roomSnapshot(room) {
+  return {
+    code: room.code,
+    state: room.state,
+    seats: { host: !!room.host, guest: !!room.guest },
+    connected: { host: !!(room.hostWs && room.hostWs.readyState === WebSocket.OPEN), guest: !!(room.guestWs && room.guestWs.readyState === WebSocket.OPEN) },
+    rules: room.rules,
+    ready: Array.from(room.ready),
+    blackSeat: room.blackSeat,
+  };
+}
+function sendRoom(room) {
+  const snap = { type: 'room', ...roomSnapshot(room) };
+  send(room.hostWs, snap);
+  send(room.guestWs, snap);
+}
+function broadcast(room, obj, exceptSeat) {
+  if (exceptSeat !== 'host') send(room.hostWs, obj);
+  if (exceptSeat !== 'guest') send(room.guestWs, obj);
+}
+
+function clearTimer(t) { if (t) clearTimeout(t); }
+
+/* ===== 部屋の生成と破棄 ===== */
+function makeCode() {
+  for (let i = 0; i < 20; i++) {
+    const code = String(1000 + Math.floor(Math.random() * 9000));
+    if (!rooms.has(code)) return code;
+  }
+  return String(1000 + Math.floor(Math.random() * 9000)) + String(Math.floor(Math.random() * 10));
+}
+
+function deleteRoom(room) {
+  clearTimer(room.expiryTimer);
+  clearTimer(room.turnTimer);
+  for (const seat of ['host', 'guest']) clearTimer(room.disconnectTimers[seat]);
+  // 部屋がなくなったので、残っているプレイヤーの紐付けも外す。
+  // 外さないと、解散した部屋に「もう入っている」と扱われてしまう。
+  for (const id of [room.host, room.guest]) {
+    const c = id && clientsById.get(id);
+    if (c) { c.code = null; c.seat = null; }
+  }
+  rooms.delete(room.code);
+  log('room deleted', room.code);
+}
+
+function scheduleExpiry(room) {
+  clearTimer(room.expiryTimer);
+  // 10分の期限は待機中の部屋だけ。対戦が始まったらタイマーは消す。
+  room.expiryTimer = setTimeout(() => {
+    if (room.state !== 'waiting') return;
+    log('room expired', room.code);
+    broadcast(room, { type: 'room_closed', reason: 'expired' });
+    deleteRoom(room);
+  }, ROOM_TTL_MS);
+}
+
+/* ===== 対局の進行 ===== */
+function armTurnTimer(room) {
+  clearTimer(room.turnTimer);
+  room.deadline = Date.now() + room.rules.timeLimit * 1000;
+  const turnColor = room.turn;
+  room.turnTimer = setTimeout(() => onTurnTimeout(room, turnColor), room.rules.timeLimit * 1000);
+}
+
+function sendBoard(room, lastMove) {
+  const counts = countStones(room.board);
+  broadcast(room, {
+    type: 'board',
+    board: room.board,
+    turn: room.turn,
+    turnSeat: colorSeat(room, room.turn),
+    lastMove: lastMove || null,
+    black: counts.black,
+    white: counts.white,
+    deadline: room.deadline,
+    timeLimit: room.rules.timeLimit,
+  });
+}
+
+function endGame(room, reason, winnerSeat) {
+  clearTimer(room.turnTimer);
+  room.state = 'over';
+  const counts = countStones(room.board);
+  broadcast(room, {
+    type: 'gameover',
+    winner: winnerSeat || null,
+    black: counts.black,
+    white: counts.white,
+    reason,
+  });
+  log('gameover', room.code, 'reason=' + reason, 'winner=' + (winnerSeat || 'draw'));
+}
+
+// 着手のあと、相手に合法手がなければパス。両方なければ終局。
+function advanceAfterMove(room) {
+  const nextColor = opponent(room.turn);
+  const nextMoves = legalMoves(room.board, nextColor);
+  if (nextMoves.length > 0) {
+    room.turn = nextColor;
+    armTurnTimer(room);
+    sendBoard(room, room.lastMove);
+    return;
+  }
+  // 相手はパス
+  const passSeat = colorSeat(room, nextColor);
+  broadcast(room, { type: 'pass', by: passSeat, turnSeat: colorSeat(room, room.turn) });
+  log('pass', room.code, 'by=' + passSeat);
+  const myMoves = legalMoves(room.board, room.turn);
+  if (myMoves.length === 0) {
+    // 両方置けない＝終局
+    const counts = countStones(room.board);
+    const winner = counts.black > counts.white ? room.blackSeat
+      : counts.white > counts.black ? otherSeat(room.blackSeat) : null;
+    endGame(room, 'normal', winner);
+    return;
+  }
+  // 同じ人のターンが続く（タイマーを掛け直す）
+  armTurnTimer(room);
+  sendBoard(room, room.lastMove);
+}
+
+function onTurnTimeout(room, turnColor) {
+  if (room.state !== 'playing' || room.turn !== turnColor) return;
+  const bySeat = colorSeat(room, turnColor);
+  broadcast(room, { type: 'timeout', by: bySeat });
+  log('timeout', room.code, 'by=' + bySeat);
+  // 石を置かずに相手のターンになる（パスと同じ扱い）
+  room.turn = opponent(turnColor);
+  // 次の番の人に合法手がなければパス／終局の判定へ
+  const nextMoves = legalMoves(room.board, room.turn);
+  if (nextMoves.length > 0) {
+    armTurnTimer(room);
+    sendBoard(room, null);
+    return;
+  }
+  const passSeat = colorSeat(room, room.turn);
+  broadcast(room, { type: 'pass', by: passSeat, turnSeat: colorSeat(room, opponent(room.turn)) });
+  room.turn = opponent(room.turn);
+  const myMoves = legalMoves(room.board, room.turn);
+  if (myMoves.length === 0) {
+    const counts = countStones(room.board);
+    const winner = counts.black > counts.white ? room.blackSeat
+      : counts.white > counts.black ? otherSeat(room.blackSeat) : null;
+    endGame(room, 'normal', winner);
+    return;
+  }
+  armTurnTimer(room);
+  sendBoard(room, null);
+}
+
+function startGame(room) {
+  room.board = initialBoard();
+  room.turn = BLACK;
+  room.state = 'playing';
+  room.ready.clear();
+  room.rematch.clear();
+  room.lastMove = null;
+  clearTimer(room.expiryTimer); // 対戦中は部屋の有効期限なし
+  armTurnTimer(room);
+  const counts = countStones(room.board);
+  broadcast(room, {
+    type: 'start',
+    board: room.board,
+    turn: room.turn,
+    turnSeat: room.blackSeat,
+    blackSeat: room.blackSeat,
+    whiteSeat: otherSeat(room.blackSeat),
+    black: counts.black,
+    white: counts.white,
+    timeLimit: room.rules.timeLimit,
+    deadline: room.deadline,
+  });
+  log('game start', room.code, 'black=' + room.blackSeat, 'timeLimit=' + room.rules.timeLimit);
+}
+
+/* ===== クライアントの処理 ===== */
+function newClient(ws) {
+  const client = { id: randomUUID(), ws, code: null, seat: null };
+  clientsByWs.set(ws, client);
+  clientsById.set(client.id, client);
+  send(ws, { type: 'welcome', clientId: client.id });
+  return client;
+}
+
+function getRoomFor(client) {
+  if (!client.code) return null;
+  return rooms.get(client.code) || null;
+}
+
+function detachClient(client) {
+  const room = getRoomFor(client);
+  if (!room) return;
+  const seat = client.seat;
+  if (seat === 'host') room.hostWs = null;
+  if (seat === 'guest') room.guestWs = null;
+  if (room.state === 'waiting') {
+    if (seat === 'host') {
+      // ホストが抜けたら部屋は解散
+      send(room.guestWs, { type: 'room_closed', reason: 'host_left' });
+      deleteRoom(room);
+    } else {
+      // ゲストが抜けたらホストだけ残る
+      room.guest = null;
+      room.ready.delete('guest');
+      client.code = null; client.seat = null;
+      sendRoom(room);
+    }
+  } else if (room.state === 'playing') {
+    // 切断を相手に知らせ、15秒の猶予タイマーを掛ける
+    broadcast(room, { type: 'opponent_disconnected', seat, graceMs: RECONNECT_GRACE_MS });
+    log('disconnected', room.code, seat, 'grace ' + RECONNECT_GRACE_MS + 'ms');
+    clearTimer(room.disconnectTimers[seat]);
+    room.disconnectTimers[seat] = setTimeout(() => {
+      // まだ戻っていなければ切断した側の負け
+      const wsNow = seatWs(room, seat);
+      if (wsNow && wsNow.readyState === WebSocket.OPEN) return;
+      if (room.state !== 'playing') return;
+      log('reconnect grace expired', room.code, seat);
+      endGame(room, 'disconnect', otherSeat(seat));
+    }, RECONNECT_GRACE_MS);
+  } else if (room.state === 'over') {
+    // 終局後：片方が抜けたら再戦はできないので部屋は解散する
+    const other = otherSeat(seat);
+    send(seatWs(room, other), { type: 'room_closed', reason: 'opponent_left' });
+    deleteRoom(room);
+  }
+}
+
+function handleMessage(ws, client, msg) {
+  if (typeof msg !== 'object' || msg === null || typeof msg.type !== 'string') {
+    send(ws, { type: 'error', message: 'bad_message' });
+    return;
+  }
+  switch (msg.type) {
+    case 'create': {
+      if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
+      const code = makeCode();
+      const room = {
+        code,
+        host: client.id, guest: null,
+        hostWs: ws, guestWs: null,
+        state: 'waiting',
+        rules: { first: 'host', timeLimit: 60 },
+        board: initialBoard(),
+        turn: BLACK,
+        blackSeat: 'host',
+        ready: new Set(),
+        rematch: new Set(),
+        expiryTimer: null, turnTimer: null,
+        disconnectTimers: { host: null, guest: null },
+        deadline: null,
+        lastMove: null,
+      };
+      rooms.set(code, room);
+      client.code = code;
+      client.seat = 'host';
+      scheduleExpiry(room);
+      send(ws, { type: 'created', code });
+      sendRoom(room);
+      log('room created', code);
+      return;
+    }
+    case 'join': {
+      if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
+      const code = String(msg.code || '');
+      const room = rooms.get(code);
+      if (!room) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
+      if (room.state !== 'waiting') { send(ws, { type: 'error', message: 'game_already_started' }); return; }
+      if (room.guest) { send(ws, { type: 'error', message: 'room_full' }); return; }
+      room.guest = client.id;
+      room.guestWs = ws;
+      client.code = code;
+      client.seat = 'guest';
+      send(ws, { type: 'joined', code });
+      sendRoom(room);
+      log('joined', code, 'guest=' + client.id);
+      return;
+    }
+    case 'set_rules': {
+      const room = getRoomFor(client);
+      if (!room || client.seat !== 'host') { send(ws, { type: 'error', message: 'not_host' }); return; }
+      if (room.state !== 'waiting') { send(ws, { type: 'error', message: 'not_waiting' }); return; }
+      const first = msg.first === 'guest' ? 'guest' : 'host';
+      const timeLimit = TIME_LIMITS.includes(msg.timeLimit) ? msg.timeLimit : room.rules.timeLimit;
+      room.rules = { first, timeLimit };
+      room.blackSeat = first; // 先手＝黒。ホストが先手ならホストが黒。
+      broadcast(room, { type: 'rules', rules: room.rules });
+      sendRoom(room);
+      log('rules set', room.code, JSON.stringify(room.rules));
+      return;
+    }
+    case 'ready': {
+      const room = getRoomFor(client);
+      if (!room || room.state !== 'waiting') { send(ws, { type: 'error', message: 'not_waiting' }); return; }
+      if (!room.host || !room.guest) { send(ws, { type: 'error', message: 'waiting_for_opponent' }); return; }
+      room.ready.add(client.seat);
+      broadcast(room, { type: 'ready_update', ready: Array.from(room.ready) });
+      if (room.ready.has('host') && room.ready.has('guest')) startGame(room);
+      return;
+    }
+    case 'move': {
+      const room = getRoomFor(client);
+      if (!room || room.state !== 'playing') { send(ws, { type: 'error', message: 'not_playing' }); return; }
+      const myColor = seatColor(room, client.seat);
+      if (myColor !== room.turn) { send(ws, { type: 'error', message: 'not_your_turn' }); return; }
+      const idx = Number(msg.index);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 63) { send(ws, { type: 'error', message: 'bad_index' }); return; }
+      const flips = flipsFor(room.board, idx, myColor);
+      if (!flips.length) { send(ws, { type: 'error', message: 'illegal_move' }); return; }
+      clearTimer(room.turnTimer);
+      room.board = applyMove(room.board, { idx, flips }, myColor);
+      room.lastMove = { index: idx, by: client.seat, flips };
+      log('move', room.code, client.seat, 'idx=' + idx, 'flips=' + flips.length);
+      advanceAfterMove(room);
+      return;
+    }
+    case 'resign': {
+      const room = getRoomFor(client);
+      if (!room || room.state !== 'playing') { send(ws, { type: 'error', message: 'not_playing' }); return; }
+      endGame(room, 'resign', otherSeat(client.seat));
+      return;
+    }
+    case 'rematch': {
+      const room = getRoomFor(client);
+      if (!room || room.state !== 'over') { send(ws, { type: 'error', message: 'not_over' }); return; }
+      if (room.rematch.has(client.seat)) return; // 二重押しは無視
+      room.rematch.add(client.seat);
+      // 相手が押したことを知らせる
+      send(seatWs(room, otherSeat(client.seat)), { type: 'rematch', from: client.seat });
+      if (room.rematch.has('host') && room.rematch.has('guest')) {
+        broadcast(room, { type: 'rematch_ok' });
+        startGame(room);
+      }
+      return;
+    }
+    case 'phrase': {
+      const room = getRoomFor(client);
+      if (!room) { send(ws, { type: 'error', message: 'not_in_room' }); return; }
+      if (!PHRASES.includes(msg.text)) { send(ws, { type: 'error', message: 'invalid_phrase' }); return; }
+      // 自由文は受け付けない。4つの定型文だけを相手に中継する。
+      send(seatWs(room, otherSeat(client.seat)), { type: 'phrase', from: client.seat, text: msg.text });
+      return;
+    }
+    case 'leave': {
+      const room = getRoomFor(client);
+      if (!room) return;
+      if (room.state === 'playing') {
+        // 対戦中の退出は投了と同じ扱い
+        endGame(room, 'resign', otherSeat(client.seat));
+        detachClient(client);
+        client.code = null; client.seat = null;
+        return;
+      }
+      detachClient(client);
+      client.code = null; client.seat = null;
+      return;
+    }
+    case 'reconnect': {
+      // { type:'reconnect', clientId, code }
+      const old = clientsById.get(msg.clientId);
+      const room = rooms.get(String(msg.code || ''));
+      if (!old || !room) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
+      const seat = room.host === msg.clientId ? 'host' : room.guest === msg.clientId ? 'guest' : null;
+      if (!seat) { send(ws, { type: 'error', message: 'not_in_room' }); return; }
+      // 猶予タイマーが切れて終局済みなら復帰できない
+      if (room.state === 'playing' && room.disconnectTimers[seat]) {
+        clearTimer(room.disconnectTimers[seat]);
+        room.disconnectTimers[seat] = null;
+      }
+      // この接続を元の client として引き継ぐ（新規発行した仮の id は捨てる）。
+      // こうしないと、復帰後の着手が「部屋にいない」と扱われてしまう。
+      clientsById.delete(client.id);
+      client.id = old.id;
+      client.code = room.code;
+      client.seat = seat;
+      clientsById.set(client.id, client);
+      if (seat === 'host') room.hostWs = ws; else room.guestWs = ws;
+      const counts = countStones(room.board);
+      send(ws, {
+        type: 'reconnected',
+        ...roomSnapshot(room),
+        board: room.board,
+        turn: room.turn,
+        turnSeat: room.state === 'playing' ? colorSeat(room, room.turn) : null,
+        black: counts.black,
+        white: counts.white,
+        deadline: room.deadline,
+      });
+      broadcast(room, { type: 'opponent_reconnected', seat }, seat);
+      log('reconnected', room.code, seat);
+      return;
+    }
+    default:
+      send(ws, { type: 'error', message: 'unknown_type' });
+  }
+}
+
+/* ===== サーバー起動 ===== */
+const httpServer = http.createServer((req, res) => {
+  if (req.url === '/health' || req.url === '/') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', rooms: rooms.size }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+const wss = new WebSocket.Server({ server: httpServer });
+
+wss.on('connection', (ws) => {
+  const client = newClient(ws);
+  ws.on('message', (data) => {
+    let msg;
+    try { msg = JSON.parse(String(data)); } catch (e) {
+      send(ws, { type: 'error', message: 'bad_json' });
+      return;
+    }
+    try { handleMessage(ws, client, msg); } catch (e) {
+      console.error('handler error', e);
+      send(ws, { type: 'error', message: 'server_error' });
+    }
+  });
+  ws.on('close', () => {
+    // 再接続の場合は clientsById に残した client を再利用するため、
+    // ここでは ws との紐付けだけ外す（client 自体は残す）。
+    const cur = clientsByWs.get(ws);
+    if (cur) {
+      clientsByWs.delete(ws);
+      // 再接続用の clientId は残す。ただし ws が古いままにならないよう、
+      // detach は client オブジェクトで行う。
+      detachClient(cur);
+    }
+  });
+  ws.on('error', () => { /* close で処理する */ });
+});
+
+httpServer.listen(PORT, () => {
+  log('tora-reversi server listening on port ' + PORT);
+  log('room TTL ' + ROOM_TTL_MS + 'ms, reconnect grace ' + RECONNECT_GRACE_MS + 'ms');
+});
