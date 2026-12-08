@@ -90,6 +90,8 @@ function colorSeat(room, color) { return color === BLACK ? room.blackSeat : othe
 function roomSnapshot(room) {
   return {
     code: room.code,
+    name: room.name,
+    isPrivate: room.isPrivate,
     state: room.state,
     seats: { host: !!room.host, guest: !!room.guest },
     connected: { host: !!(room.hostWs && room.hostWs.readyState === WebSocket.OPEN), guest: !!(room.guestWs && room.guestWs.readyState === WebSocket.OPEN) },
@@ -117,6 +119,74 @@ function makeCode() {
     if (!rooms.has(code)) return code;
   }
   return String(1000 + Math.floor(Math.random() * 9000)) + String(Math.floor(Math.random() * 10));
+}
+
+/* 部屋の名前：最大10文字。空なら「みんなの へや」。制御文字は除く */
+var MAX_ROOM_NAME = 10;
+var DEFAULT_ROOM_NAME = 'みんなの へや';
+function cleanRoomName(name) {
+  var s = String(name || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim();
+  if (!s) return DEFAULT_ROOM_NAME;
+  return s.slice(0, MAX_ROOM_NAME);
+}
+
+/* 待機中の公開部屋（ゲスト待ち）を、待ちが長い順に並べる */
+function publicWaitingRooms() {
+  var list = [];
+  for (const room of rooms.values()) {
+    if (!room.isPrivate && room.state === 'waiting' && !room.guest) list.push(room);
+  }
+  list.sort(function (a, b) { return a.createdAt - b.createdAt; });
+  return list;
+}
+/* 公開部屋の一覧（クライアントに見せる形）。id は部屋の内部番号で、表示はしない */
+function publicRoomList(list) {
+  return list.map(function (room) {
+    return { id: room.code, name: room.name, timeLimit: room.rules.timeLimit, first: room.rules.first };
+  });
+}
+
+/* 部屋を作る（create / quick_match で共用）。作った部屋を返す */
+function createRoom(ws, client, name, isPrivate) {
+  const code = makeCode();
+  const room = {
+    code,
+    name: cleanRoomName(name),
+    isPrivate: !!isPrivate,
+    createdAt: Date.now(),
+    host: client.id, guest: null,
+    hostWs: ws, guestWs: null,
+    state: 'waiting',
+    rules: { first: 'host', timeLimit: 60 },
+    board: initialBoard(),
+    turn: BLACK,
+    blackSeat: 'host',
+    ready: new Set(),
+    rematch: new Set(),
+    expiryTimer: null, turnTimer: null,
+    disconnectTimers: { host: null, guest: null },
+    deadline: null,
+    lastMove: null,
+  };
+  rooms.set(code, room);
+  client.code = code;
+  client.seat = 'host';
+  scheduleExpiry(room);
+  send(ws, { type: 'created', code, name: room.name, isPrivate: room.isPrivate });
+  sendRoom(room);
+  log('room created', code, room.isPrivate ? 'private' : 'public', room.name);
+  return room;
+}
+
+/* 部屋に入る（join / join_public / quick_match で共用）。呼び出し側で待機中・空きを確認すること */
+function joinRoom(ws, client, room) {
+  room.guest = client.id;
+  room.guestWs = ws;
+  client.code = room.code;
+  client.seat = 'guest';
+  send(ws, { type: 'joined', code: room.code, name: room.name, isPrivate: room.isPrivate });
+  sendRoom(room);
+  log('joined', room.code, 'guest=' + client.id);
 }
 
 function deleteRoom(room) {
@@ -324,30 +394,8 @@ function handleMessage(ws, client, msg) {
   switch (msg.type) {
     case 'create': {
       if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
-      const code = makeCode();
-      const room = {
-        code,
-        host: client.id, guest: null,
-        hostWs: ws, guestWs: null,
-        state: 'waiting',
-        rules: { first: 'host', timeLimit: 60 },
-        board: initialBoard(),
-        turn: BLACK,
-        blackSeat: 'host',
-        ready: new Set(),
-        rematch: new Set(),
-        expiryTimer: null, turnTimer: null,
-        disconnectTimers: { host: null, guest: null },
-        deadline: null,
-        lastMove: null,
-      };
-      rooms.set(code, room);
-      client.code = code;
-      client.seat = 'host';
-      scheduleExpiry(room);
-      send(ws, { type: 'created', code });
-      sendRoom(room);
-      log('room created', code);
+      // isPrivate が送られてこない古いクライアントは、従来どおりプライベート部屋にする
+      createRoom(ws, client, msg.name, msg.isPrivate !== false);
       return;
     }
     case 'join': {
@@ -355,15 +403,43 @@ function handleMessage(ws, client, msg) {
       const code = String(msg.code || '');
       const room = rooms.get(code);
       if (!room) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
+      // 番号で入れるのはプライベート部屋だけ。公開部屋の番号は表示しない
+      if (!room.isPrivate) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
       if (room.state !== 'waiting') { send(ws, { type: 'error', message: 'game_already_started' }); return; }
       if (room.guest) { send(ws, { type: 'error', message: 'room_full' }); return; }
-      room.guest = client.id;
-      room.guestWs = ws;
-      client.code = code;
-      client.seat = 'guest';
-      send(ws, { type: 'joined', code });
-      sendRoom(room);
-      log('joined', code, 'guest=' + client.id);
+      joinRoom(ws, client, room);
+      return;
+    }
+    case 'quick_match': {
+      if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
+      const waiting = publicWaitingRooms();
+      if (waiting.length === 0) {
+        // 公開部屋がなければ、自分がホストになって公開部屋を作って待つ
+        createRoom(ws, client, '', false);
+        return;
+      }
+      if (waiting.length === 1) {
+        // 1つだけならそのまま入る
+        joinRoom(ws, client, waiting[0]);
+        return;
+      }
+      // 2つ以上なら一覧を送って選んでもらう
+      send(ws, { type: 'public_rooms', rooms: publicRoomList(waiting) });
+      return;
+    }
+    case 'list_public': {
+      if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
+      send(ws, { type: 'public_rooms', rooms: publicRoomList(publicWaitingRooms()) });
+      return;
+    }
+    case 'join_public': {
+      if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
+      const id = String(msg.id || '');
+      const room = rooms.get(id);
+      if (!room || room.isPrivate) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
+      if (room.state !== 'waiting') { send(ws, { type: 'error', message: 'game_already_started' }); return; }
+      if (room.guest) { send(ws, { type: 'error', message: 'room_full' }); return; }
+      joinRoom(ws, client, room);
       return;
     }
     case 'set_rules': {
