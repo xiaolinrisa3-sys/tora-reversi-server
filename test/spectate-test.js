@@ -152,10 +152,31 @@ const { T, sleep, legalMoves, countStones, check, finish } = require('./helpers'
   const roomWithSpec = await a.waitFor((m) => m.type === 'room' && m.spectators === 1);
   check(roomWithSpec.spectators === 1, '部屋スナップショットに観戦者数が出る');
 
+  // 観戦者の再接続：切断しても15秒以内に戻れば観戦者として復帰し、今の盤面が届く
+  const s2Id = s2.clientId;
+  s2.close();
+  await sleep(300);
+  check(!a.has((m) => m.type === 'opponent_disconnected'), '観戦者の切断はホストに知らされない（再接続待ち）');
+  check(!b.has((m) => m.type === 'opponent_disconnected'), '観戦者の切断はゲストに知らされない（再接続待ち）');
+  const s2r = await new T('spectator-reconnected').connect();
+  s2r.send({ type: 'reconnect', clientId: s2Id, code });
+  const recS = await s2r.waitFor((m) => m.type === 'reconnected');
+  check(recS.spectating === true && recS.state === 'playing', '観戦者が再接続で復帰できる');
+  check(recS.seat === 'spectator', '再接続した観戦者の座席は spectator');
+  check(JSON.stringify(recS.board) === JSON.stringify(board), '再接続した観戦者に今の盤面が届く');
+  // 復帰した観戦者にもその後の着手が届く
+  const mv5 = legalMoves(board, 1)[0];
+  a.send({ type: 'move', index: mv5 });
+  const b5a = await a.waitFor((m) => m.type === 'board');
+  await b.waitFor((m) => m.type === 'board');
+  const b5s = await s2r.waitFor((m) => m.type === 'board');
+  check(JSON.stringify(b5s.board) === JSON.stringify(b5a.board), '復帰した観戦者にも着手が届く');
+  board = b5a.board.slice();
+
   // ゲストが投了すると、観戦者にも終局が届く
   b.send({ type: 'resign' });
   const overA = await a.waitFor((m) => m.type === 'gameover');
-  const overS = await s2.waitFor((m) => m.type === 'gameover');
+  const overS = await s2r.waitFor((m) => m.type === 'gameover');
   check(overA.reason === 'resign' && overA.winner === 'host', '投了でホストの勝ち');
   check(overS.reason === 'resign' && overS.winner === 'host', '終局も観戦者に届く');
 
@@ -167,6 +188,6 @@ const { T, sleep, legalMoves, countStones, check, finish } = require('./helpers'
   a.close();
   b.close();
   c.close();
-  s2.close();
+  s2r.close();
   finish();
 })().catch((e) => { console.error(e); process.exit(1); });

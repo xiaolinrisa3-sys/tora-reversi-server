@@ -175,6 +175,10 @@ function createRoom(ws, client, name, isPrivate) {
     undoUsed: { host: 0, guest: 0 },
     // 観戦者：ws の Set。着手・まった・パス・時間切れ・終局を対局者と同じく受け取る
     spectators: new Set(),
+    // 観戦者の再接続用：clientId -> { ws, timer }。切断後15秒は席を保持する
+    spectatorIds: new Map(),
+    // 終局の記録：{ winner, reason, black, white, endedAt }。再接続時に返す
+    gameover: null,
   };
   rooms.set(code, room);
   client.code = code;
@@ -201,6 +205,9 @@ function deleteRoom(room) {
   clearTimer(room.expiryTimer);
   clearTimer(room.turnTimer);
   for (const seat of ['host', 'guest']) clearTimer(room.disconnectTimers[seat]);
+  // 観戦者の再接続待ちタイマーも止める
+  for (const rec of room.spectatorIds.values()) clearTimer(rec.timer);
+  room.spectatorIds.clear();
   // 観戦者がいれば紐付けを外し、部屋がなくなったことを知らせる
   for (const ws of room.spectators) {
     const c = clientsByWs.get(ws);
@@ -256,12 +263,21 @@ function endGame(room, reason, winnerSeat) {
   clearTimer(room.turnTimer);
   room.state = 'over';
   const counts = countStones(room.board);
+  // 終局の記録を残す。再接続時に winner / reason / endedAt を返すため。
+  room.gameover = {
+    winner: winnerSeat || null,
+    reason,
+    black: counts.black,
+    white: counts.white,
+    endedAt: Date.now(),
+  };
   broadcast(room, {
     type: 'gameover',
     winner: winnerSeat || null,
     black: counts.black,
     white: counts.white,
     reason,
+    endedAt: room.gameover.endedAt,
   });
   log('gameover', room.code, 'reason=' + reason, 'winner=' + (winnerSeat || 'draw'));
 }
@@ -327,6 +343,7 @@ function startGame(room) {
   room.board = initialBoard();
   room.turn = BLACK;
   room.state = 'playing';
+  room.gameover = null;
   room.ready.clear();
   room.rematch.clear();
   room.lastMove = null;
@@ -365,18 +382,39 @@ function getRoomFor(client) {
   return rooms.get(client.code) || null;
 }
 
-function detachClient(client) {
+function detachClient(client, explicit) {
   const room = getRoomFor(client);
   if (!room) return;
   // 観戦者の切断・退出は対局に影響しない。タイマーも勝敗も触らない。
   if (client.seat === 'spectator') {
-    room.spectators.delete(client.ws);
-    client.code = null; client.seat = null;
+    if (explicit) {
+      // 明示的な退出（leave）：すぐ抜ける
+      room.spectators.delete(client.ws);
+      const rec = room.spectatorIds.get(client.id);
+      if (rec) { clearTimer(rec.timer); room.spectatorIds.delete(client.id); }
+      client.code = null; client.seat = null;
+    } else {
+      // 切断：15秒の猶予のあいだ観戦席を保持し、同じ clientId での再接続を待つ
+      const rec = room.spectatorIds.get(client.id);
+      if (rec) {
+        clearTimer(rec.timer);
+        rec.timer = setTimeout(() => {
+          room.spectators.delete(rec.ws);
+          room.spectatorIds.delete(client.id);
+          const c = clientsById.get(client.id);
+          if (c) { c.code = null; c.seat = null; }
+          log('spectator grace expired', room.code);
+        }, RECONNECT_GRACE_MS);
+      }
+    }
     return;
   }
   const seat = client.seat;
-  if (seat === 'host') room.hostWs = null;
-  if (seat === 'guest') room.guestWs = null;
+  // 再接続で座席の ws が新しいものに差し替わっている場合、古い切断で消さない
+  if (seat === 'host' && room.hostWs === client.ws) room.hostWs = null;
+  if (seat === 'guest' && room.guestWs === client.ws) room.guestWs = null;
+  // 座席の ws が残っている＝再接続済みで、この切断は古いソケットの遅延。何もしない。
+  if ((seat === 'host' || seat === 'guest') && seatWs(room, seat)) return;
   if (room.state === 'waiting') {
     if (seat === 'host') {
       // ホストが抜けたら部屋は解散
@@ -403,10 +441,24 @@ function detachClient(client) {
       endGame(room, 'disconnect', otherSeat(seat));
     }, RECONNECT_GRACE_MS);
   } else if (room.state === 'over') {
-    // 終局後：片方が抜けたら再戦はできないので部屋は解散する
-    const other = otherSeat(seat);
-    send(seatWs(room, other), { type: 'room_closed', reason: 'opponent_left' });
-    deleteRoom(room);
+    if (explicit) {
+      // 明示的な退出（タイトルへ等）：部屋はすぐ解散する
+      const other = otherSeat(seat);
+      send(seatWs(room, other), { type: 'room_closed', reason: 'opponent_left' });
+      deleteRoom(room);
+    } else {
+      // 終局後の切断（リロード等）：15秒の猶予のあいだ部屋を残し、戻れば結果を見られる。
+      // 猶予を過ぎたら部屋を解散し、残っている相手に知らせる。
+      clearTimer(room.disconnectTimers[seat]);
+      room.disconnectTimers[seat] = setTimeout(() => {
+        if (!rooms.has(room.code) || room.state !== 'over') return;
+        const wsNow = seatWs(room, seat);
+        if (wsNow && wsNow.readyState === WebSocket.OPEN) return;
+        const other = otherSeat(seat);
+        send(seatWs(room, other), { type: 'room_closed', reason: 'opponent_left' });
+        deleteRoom(room);
+      }, RECONNECT_GRACE_MS);
+    }
   }
 }
 
@@ -480,6 +532,7 @@ function handleMessage(ws, client, msg) {
       if (!room) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
       if (room.state !== 'playing') { send(ws, { type: 'error', message: 'not_playing' }); return; }
       room.spectators.add(ws);
+      room.spectatorIds.set(client.id, { ws, timer: null });
       client.code = room.code;
       client.seat = 'spectator';
       const counts = countStones(room.board);
@@ -625,7 +678,7 @@ function handleMessage(ws, client, msg) {
     case 'leave': {
       // 観戦者の退出は投了にならない。対局はそのまま続く。
       if (client.seat === 'spectator') {
-        detachClient(client);
+        detachClient(client, true);
         return;
       }
       const room = getRoomFor(client);
@@ -633,11 +686,11 @@ function handleMessage(ws, client, msg) {
       if (room.state === 'playing') {
         // 対戦中の退出は投了と同じ扱い
         endGame(room, 'resign', otherSeat(client.seat));
-        detachClient(client);
+        detachClient(client, true);
         client.code = null; client.seat = null;
         return;
       }
-      detachClient(client);
+      detachClient(client, true);
       client.code = null; client.seat = null;
       return;
     }
@@ -646,12 +699,26 @@ function handleMessage(ws, client, msg) {
       const old = clientsById.get(msg.clientId);
       const room = rooms.get(String(msg.code || ''));
       if (!old || !room) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
-      const seat = room.host === msg.clientId ? 'host' : room.guest === msg.clientId ? 'guest' : null;
+      const seat = room.host === msg.clientId ? 'host'
+        : room.guest === msg.clientId ? 'guest'
+        : room.spectatorIds.has(msg.clientId) ? 'spectator' : null;
       if (!seat) { send(ws, { type: 'error', message: 'not_in_room' }); return; }
-      // 猶予タイマーが切れて終局済みなら復帰できない
-      if (room.state === 'playing' && room.disconnectTimers[seat]) {
-        clearTimer(room.disconnectTimers[seat]);
-        room.disconnectTimers[seat] = null;
+      // 猶予タイマーが残っていれば止める（対局中・終局後・観戦のどれでも）。
+      // 猶予が切れて終局済みでも、部屋が残っていれば結果を見られる。
+      if (seat === 'spectator') {
+        const rec = room.spectatorIds.get(msg.clientId);
+        if (rec) {
+          clearTimer(rec.timer);
+          room.spectators.delete(rec.ws);
+          rec.ws = ws;
+          rec.timer = null;
+          room.spectators.add(ws);
+        }
+      } else {
+        if (room.disconnectTimers[seat]) {
+          clearTimer(room.disconnectTimers[seat]);
+          room.disconnectTimers[seat] = null;
+        }
       }
       // この接続を元の client として引き継ぐ（新規発行した仮の id は捨てる）。
       // こうしないと、復帰後の着手が「部屋にいない」と扱われてしまう。
@@ -660,11 +727,13 @@ function handleMessage(ws, client, msg) {
       client.code = room.code;
       client.seat = seat;
       clientsById.set(client.id, client);
-      if (seat === 'host') room.hostWs = ws; else room.guestWs = ws;
+      if (seat === 'host') room.hostWs = ws; else if (seat === 'guest') room.guestWs = ws;
       const counts = countStones(room.board);
-      send(ws, {
+      const reconnected = {
         type: 'reconnected',
         ...roomSnapshot(room),
+        seat,
+        spectating: seat === 'spectator',
         board: room.board,
         turn: room.turn,
         turnSeat: room.state === 'playing' ? colorSeat(room, room.turn) : null,
@@ -672,8 +741,16 @@ function handleMessage(ws, client, msg) {
         white: counts.white,
         deadline: room.deadline,
         undoLeft: { host: 3 - room.undoUsed.host, guest: 3 - room.undoUsed.guest },
-      });
-      broadcast(room, { type: 'opponent_reconnected', seat }, seat);
+      };
+      if (room.state === 'over' && room.gameover) {
+        // 終局後の再接続：保存した勝者・理由・終局時刻を返す。
+        // 石数から勝敗を推測すると、投了で終わった同数の対局がひきわけに見えてしまうため。
+        reconnected.winner = room.gameover.winner;
+        reconnected.reason = room.gameover.reason;
+        reconnected.endedAt = room.gameover.endedAt;
+      }
+      send(ws, reconnected);
+      if (seat !== 'spectator') broadcast(room, { type: 'opponent_reconnected', seat }, seat);
       log('reconnected', room.code, seat);
       return;
     }

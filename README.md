@@ -29,10 +29,16 @@ npm test
 
 `test/flow-test.js`（部屋作成→2人参加→かいし→着手→盤面の共有、投了、再戦）と
 `test/public-test.js`（公開部屋・クイックマッチ・一覧からの参加）と
-`test/disconnect-test.js`（部屋の有効期限、切断と再接続、猶予切れ、時間切れ）と
+`test/disconnect-test.js`（部屋の有効期限、切断と再接続、猶予切れ、時間切れ、
+投了で終わった同数の対局への再接続、観戦者の猶予切れ）と
 `test/undo-test.js`（まった）と
-`test/spectate-test.js`（オンライン観戦）を実行します。
+`test/spectate-test.js`（オンライン観戦、観戦者の再接続）を実行します。
 `disconnect-test.js` は自分でサーバーを子プロセスとして起動します（ポート 3101）。
+
+切断からの復帰：対局中の切断は15秒の猶予があり、同じ clientId で戻れば続けられます。
+終局後の切断（リロード等）も15秒のあいだ部屋が残り、戻れば結果を見られます（猶予を
+過ぎると部屋は解散します）。観戦者の切断も同じく15秒の猶予があり、戻れば観戦を続けられます。
+明示的にへやを出たとき（`leave`）はすぐ解散します。
 
 ## Render へのデプロイ（概要）
 
@@ -66,9 +72,9 @@ npm test
 | `{ type: 'resign' }` | 投了 |
 | `{ type: 'rematch' }` | 再戦希望。両方が押すと再戦 |
 | `{ type: 'phrase', text: 'よろしく！' }` | 定型文。4つだけ。自由文は受け付けない |
-| `{ type: 'spectate', code: '1234' }` | 観戦。対戦中の部屋に観戦者として入る。入れたら今の盤面（`spectating`）が送られる。対戦中の部屋だけ（待機中は `not_playing`）。観戦者は着手・まった・投了・再戦・定型文・ルール・かいしを送れない（`spectator_not_allowed`） |
+| `{ type: 'spectate', code: '1234' }` | 観戦。対戦中の部屋に観戦者として入る。入れたら今の盤面（`spectating`）が送られる。対戦中の部屋だけ（待機中は `not_playing`）。観戦者は着手・まった・投了・再戦・定型文・ルール・かいしを送れない（`spectator_not_allowed`）。観戦中に切断したら、15秒以内なら同じ clientId での `reconnect` で観戦者として復帰できる |
 | `{ type: 'list_playing' }` | 対戦中の部屋の一覧を取る（`playing_rooms`）。観戦したい部屋を探すときに使う |
-| `{ type: 'reconnect', clientId, code }` | 切断後の再接続。**最初にもらった clientId を使うこと**。再接続の直後に `welcome` で新しい clientId が届くが、それは使わず、最初に保存したものを使い続けること |
+| `{ type: 'reconnect', clientId, code }` | 切断後の再接続。**最初にもらった clientId を使うこと**。再接続の直後に `welcome` で新しい clientId が届くが、それは使わず、最初に保存したものを使い続けること。対局者だけでなく観戦者も同じ方法で復帰できる。部屋の番号（`code`）も端末に保存しておくこと（リロード後の再接続に使う） |
 
 ### サーバー → クライアント
 
@@ -88,13 +94,13 @@ npm test
 | `{ type: 'undo', by, board, turn, turnSeat, lastMove, black, white, deadline, timeLimit, undoLeft }` | まったがあった（`by` はまったをした人）。盤面が戻り、番も戻る。`undoLeft` は両方の残り回数 |
 | `{ type: 'pass', by, turnSeat }` | パス（置ける場所がないとき自動） |
 | `{ type: 'timeout', by }` | 時間切れ（石を置かずに相手のターンになる） |
-| `{ type: 'gameover', winner, black, white, reason }` | 終局。reason は `normal` / `resign` / `disconnect`。winner は `'host'` / `'guest'` / `null`（ひきわけ） |
+| `{ type: 'gameover', winner, black, white, reason, endedAt }` | 終局。reason は `normal` / `resign` / `disconnect`。winner は `'host'` / `'guest'` / `null`（ひきわけ）。`endedAt` は終局時刻（ミリ秒）。クライアントは「部屋番号＋終局時刻」を端末に記録し、再接続での再送では成績を二重に数えない |
 | `{ type: 'rematch', from }` | 相手が再戦ボタンを押した |
 | `{ type: 'rematch_ok' }` | 再戦が成立した（このあと `start` が送られる） |
 | `{ type: 'phrase', from, text }` | 相手からの定型文 |
 | `{ type: 'opponent_disconnected', seat, graceMs }` | 相手が切れた（15秒の猶予あり） |
-| `{ type: 'opponent_reconnected', seat }` | 相手が戻ってきた |
-| `{ type: 'reconnected', ...部屋と盤面の状態 }` | 再接続が成功した（今の状態を全部送る） |
+| `{ type: 'opponent_reconnected', seat }` | 相手が戻ってきた（観戦者の復帰では送らない） |
+| `{ type: 'reconnected', ...部屋と盤面の状態, seat, spectating }` | 再接続が成功した（今の状態を全部送る）。`seat` は自分の座席（`'host'` / `'guest'` / `'spectator'`）、`spectating` は観戦者かどうか。終局後の再接続では、保存した終局時の `winner` / `reason` / `endedAt` も付く（石数から勝敗を推測すると、投了で終わった同数の対局がひきわけに見えてしまうため） |
 | `{ type: 'room_closed', reason }` | 部屋がなくなった。reason は `expired`（10分経過）/ `host_left`（ホストが抜けた）/ `opponent_left`（終局後に相手が抜けた）/ `room_deleted`（観戦中に部屋がなくなった） |
 | `{ type: 'error', message }` | エラー。message は `room_not_found` / `room_full` / `illegal_move` / `not_your_turn` / `invalid_phrase` / `undo_not_available`（戻れる手がない） / `undo_exhausted`（まったを3回使い切った） / `spectator_not_allowed`（観戦者が対局の操作を送った） など |
 
