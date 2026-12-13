@@ -167,6 +167,9 @@ function createRoom(ws, client, name, isPrivate) {
     disconnectTimers: { host: null, guest: null },
     deadline: null,
     lastMove: null,
+    // まった用：各手の前の盤面（{ board, turn, lastMove }）と、座席ごとの使用回数
+    history: [],
+    undoUsed: { host: 0, guest: 0 },
   };
   rooms.set(code, room);
   client.code = code;
@@ -315,6 +318,8 @@ function startGame(room) {
   room.ready.clear();
   room.rematch.clear();
   room.lastMove = null;
+  room.history = [];
+  room.undoUsed = { host: 0, guest: 0 };
   clearTimer(room.expiryTimer); // 対戦中は部屋の有効期限なし
   armTurnTimer(room);
   const counts = countStones(room.board);
@@ -329,6 +334,7 @@ function startGame(room) {
     white: counts.white,
     timeLimit: room.rules.timeLimit,
     deadline: room.deadline,
+    undoLeft: { host: 3, guest: 3 },
   });
   log('game start', room.code, 'black=' + room.blackSeat, 'timeLimit=' + room.rules.timeLimit);
 }
@@ -474,10 +480,49 @@ function handleMessage(ws, client, msg) {
       const flips = flipsFor(room.board, idx, myColor);
       if (!flips.length) { send(ws, { type: 'error', message: 'illegal_move' }); return; }
       clearTimer(room.turnTimer);
+      // まった用：着手前の盤面を履歴に残す
+      room.history.push({ board: room.board.slice(), turn: room.turn, lastMove: room.lastMove });
       room.board = applyMove(room.board, { idx, flips }, myColor);
       room.lastMove = { index: idx, by: client.seat, flips };
       log('move', room.code, client.seat, 'idx=' + idx, 'flips=' + flips.length);
       advanceAfterMove(room);
+      return;
+    }
+    case 'undo': {
+      // まった（1局3回まで）。自分の最後の手の前に盤面を戻す（相手の返しも一緒に消える）。
+      const room = getRoomFor(client);
+      if (!room || room.state !== 'playing') { send(ws, { type: 'error', message: 'not_playing' }); return; }
+      if (room.undoUsed[client.seat] >= 3) { send(ws, { type: 'error', message: 'undo_exhausted' }); return; }
+      const myColor = seatColor(room, client.seat);
+      // 自分の手番だった直近の履歴を探す（＝自分の最後の手の前）
+      let snapIdx = -1;
+      for (let i = room.history.length - 1; i >= 0; i--) {
+        if (room.history[i].turn === myColor) { snapIdx = i; break; }
+      }
+      if (snapIdx < 0) { send(ws, { type: 'error', message: 'undo_not_available' }); return; }
+      const snap = room.history[snapIdx];
+      room.history = room.history.slice(0, snapIdx);
+      room.board = snap.board.slice();
+      room.turn = snap.turn;
+      room.lastMove = snap.lastMove || null;
+      room.undoUsed[client.seat]++;
+      clearTimer(room.turnTimer);
+      armTurnTimer(room);
+      const counts = countStones(room.board);
+      broadcast(room, {
+        type: 'undo',
+        by: client.seat,
+        board: room.board,
+        turn: room.turn,
+        turnSeat: colorSeat(room, room.turn),
+        lastMove: room.lastMove,
+        black: counts.black,
+        white: counts.white,
+        deadline: room.deadline,
+        timeLimit: room.rules.timeLimit,
+        undoLeft: { host: 3 - room.undoUsed.host, guest: 3 - room.undoUsed.guest },
+      });
+      log('undo', room.code, client.seat, 'left=' + (3 - room.undoUsed[client.seat]));
       return;
     }
     case 'resign': {
@@ -551,6 +596,7 @@ function handleMessage(ws, client, msg) {
         black: counts.black,
         white: counts.white,
         deadline: room.deadline,
+        undoLeft: { host: 3 - room.undoUsed.host, guest: 3 - room.undoUsed.guest },
       });
       broadcast(room, { type: 'opponent_reconnected', seat }, seat);
       log('reconnected', room.code, seat);

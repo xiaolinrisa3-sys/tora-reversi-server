@@ -1,6 +1,7 @@
 # とらのリバーシ オンラインたいせん サーバー
 
-オンラインたいせん（第1段階：プライベート部屋だけの最小版）用の WebSocket サーバーです。
+オンラインたいせん用の WebSocket サーバーです。プライベート部屋（番号付き）と
+公開部屋（番号なし、クイックマッチで入る）があり、部屋には名前が付けられます。
 仕様：`~/workspace/tora-reversi/オンライン設計書_v0.1.md`
 
 ## 動かし方
@@ -27,6 +28,7 @@ npm test
 ```
 
 `test/flow-test.js`（部屋作成→2人参加→かいし→着手→盤面の共有、投了、再戦）と
+`test/public-test.js`（公開部屋・クイックマッチ・一覧からの参加）と
 `test/disconnect-test.js`（部屋の有効期限、切断と再接続、猶予切れ、時間切れ）を実行します。
 `disconnect-test.js` は自分でサーバーを子プロセスとして起動します（ポート 3101）。
 
@@ -49,12 +51,16 @@ npm test
 
 | メッセージ | 意味 |
 |---|---|
-| `{ type: 'create' }` | 部屋を立てる（ホストになる） |
-| `{ type: 'join', code: '1234' }` | 4桁の番号で部屋に入る |
+| `{ type: 'create', name: 'たのしい へや', isPrivate: true }` | 部屋を立てる（ホストになる）。名前は最大10文字、空なら「みんなの へや」。`isPrivate` が `false` なら番号なしの公開部屋、それ以外（送らない場合も含む）は番号付きのプライベート部屋 |
+| `{ type: 'join', code: '1234' }` | 4桁の番号で部屋に入る。**プライベート部屋だけ**。公開部屋の番号では入れない |
+| `{ type: 'quick_match' }` | クイックマッチ。待機中の公開部屋が0件なら公開部屋を作って待つ、1件ならそのまま入る、2件以上なら一覧（`public_rooms`）を返す |
+| `{ type: 'list_public' }` | 待機中の公開部屋の一覧を取る（`public_rooms`） |
+| `{ type: 'join_public', id: '1234' }` | 一覧から選んだ公開部屋に入る。`id` は一覧で渡したもの（表示はしない） |
 | `{ type: 'leave' }` | 部屋から出る（対戦中は投了と同じ扱い） |
 | `{ type: 'set_rules', first: 'host' \| 'guest', timeLimit: 30 \| 60 \| 90 \| 120 }` | ホストだけ。ルールを決める |
 | `{ type: 'ready' }` | 「かいし」ボタン。両方が押すと対局開始 |
 | `{ type: 'move', index: 19 }` | 石を置く（0〜63のマス番号） |
+| `{ type: 'undo' }` | まった。自分の最後の手の前に盤面を戻す（相手の返しも一緒に消える）。1局3回まで。相手の承認はいらない。両方に `undo` が送られる |
 | `{ type: 'resign' }` | 投了 |
 | `{ type: 'rematch' }` | 再戦希望。両方が押すと再戦 |
 | `{ type: 'phrase', text: 'よろしく！' }` | 定型文。4つだけ。自由文は受け付けない |
@@ -65,13 +71,15 @@ npm test
 | メッセージ | 意味 |
 |---|---|
 | `{ type: 'welcome', clientId }` | 接続直後。clientId を端末に保存すること |
-| `{ type: 'created', code }` | 部屋ができた（4桁の番号） |
-| `{ type: 'joined', code }` | 部屋に入れた |
-| `{ type: 'room', code, state, seats, connected, rules, ready, blackSeat }` | 部屋の状態（入室・ルール変更・退出のたびに両方へ送る） |
+| `{ type: 'created', code, name, isPrivate }` | 部屋ができた（4桁の番号・へやの名前・公開かプライベートか）。番号は公開部屋でも内部で持ち、再接続に使うが、画面には出さない |
+| `{ type: 'joined', code, name, isPrivate }` | 部屋に入れた |
+| `{ type: 'room', code, name, isPrivate, state, seats, connected, rules, ready, blackSeat }` | 部屋の状態（入室・ルール変更・退出のたびに両方へ送る） |
+| `{ type: 'public_rooms', rooms: [{ id, name, timeLimit, first }] }` | 待機中の公開部屋の一覧。`id` は入るときに使うもの（表示はしない）。`first` は先手がホストかゲストか |
 | `{ type: 'rules', rules }` | ルールが決まった・変わった |
 | `{ type: 'ready_update', ready: ['host'] }` | かいしボタンを押した人の一覧 |
-| `{ type: 'start', board, turn, turnSeat, blackSeat, whiteSeat, black, white, timeLimit, deadline }` | 対局開始（board は64マスの配列。0=空き、1=黒、2=白） |
+| `{ type: 'start', board, turn, turnSeat, blackSeat, whiteSeat, black, white, timeLimit, deadline, undoLeft }` | 対局開始（board は64マスの配列。0=空き、1=黒、2=白）。`undoLeft` は `{ host: 3, guest: 3 }`（まったの残り回数） |
 | `{ type: 'board', board, turn, turnSeat, lastMove, black, white, deadline, timeLimit }` | 盤面全体（着手のたびに両方へ送る） |
+| `{ type: 'undo', by, board, turn, turnSeat, lastMove, black, white, deadline, timeLimit, undoLeft }` | まったがあった（`by` はまったをした人）。盤面が戻り、番も戻る。`undoLeft` は両方の残り回数 |
 | `{ type: 'pass', by, turnSeat }` | パス（置ける場所がないとき自動） |
 | `{ type: 'timeout', by }` | 時間切れ（石を置かずに相手のターンになる） |
 | `{ type: 'gameover', winner, black, white, reason }` | 終局。reason は `normal` / `resign` / `disconnect`。winner は `'host'` / `'guest'` / `null`（ひきわけ） |
@@ -82,11 +90,12 @@ npm test
 | `{ type: 'opponent_reconnected', seat }` | 相手が戻ってきた |
 | `{ type: 'reconnected', ...部屋と盤面の状態 }` | 再接続が成功した（今の状態を全部送る） |
 | `{ type: 'room_closed', reason }` | 部屋がなくなった。reason は `expired`（10分経過）/ `host_left`（ホストが抜けた） |
-| `{ type: 'error', message }` | エラー。message は `room_not_found` / `room_full` / `illegal_move` / `not_your_turn` / `invalid_phrase` など |
+| `{ type: 'error', message }` | エラー。message は `room_not_found` / `room_full` / `illegal_move` / `not_your_turn` / `invalid_phrase` / `undo_not_available`（戻れる手がない） / `undo_exhausted`（まったを3回使い切った） など |
 
 ## サーバーが決めること
 
 - 盤面の正しさはサーバーが決めます。合法手でない着手は受け付けません。
 - 持ち時間の計測もサーバーが行います。`deadline`（その手番の締め切り時刻）を
   `start` / `board` と一緒に送るので、クライアントはそれを残り時間の表示に使います。
-- 部屋番号は4桁で、他の部屋と重ならないように発行します。
+- 部屋番号は4桁で、他の部屋と重ならないように発行します。公開部屋にも内部の番号はありますが、画面には出さず、番号での参加もできません。
+- へやの名前は最大10文字に切り、制御文字と `<` `>` を除きます。空なら「みんなの へや」になります。
