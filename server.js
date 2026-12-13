@@ -98,6 +98,7 @@ function roomSnapshot(room) {
     rules: room.rules,
     ready: Array.from(room.ready),
     blackSeat: room.blackSeat,
+    spectators: room.spectators.size,
   };
 }
 function sendRoom(room) {
@@ -108,6 +109,8 @@ function sendRoom(room) {
 function broadcast(room, obj, exceptSeat) {
   if (exceptSeat !== 'host') send(room.hostWs, obj);
   if (exceptSeat !== 'guest') send(room.guestWs, obj);
+  // 観戦者にも同じ内容を送る（盤面・まった・パス・時間切れ・終局など）
+  for (const ws of room.spectators) send(ws, obj);
 }
 
 function clearTimer(t) { if (t) clearTimeout(t); }
@@ -170,6 +173,8 @@ function createRoom(ws, client, name, isPrivate) {
     // まった用：各手の前の盤面（{ board, turn, lastMove }）と、座席ごとの使用回数
     history: [],
     undoUsed: { host: 0, guest: 0 },
+    // 観戦者：ws の Set。着手・まった・パス・時間切れ・終局を対局者と同じく受け取る
+    spectators: new Set(),
   };
   rooms.set(code, room);
   client.code = code;
@@ -196,6 +201,13 @@ function deleteRoom(room) {
   clearTimer(room.expiryTimer);
   clearTimer(room.turnTimer);
   for (const seat of ['host', 'guest']) clearTimer(room.disconnectTimers[seat]);
+  // 観戦者がいれば紐付けを外し、部屋がなくなったことを知らせる
+  for (const ws of room.spectators) {
+    const c = clientsByWs.get(ws);
+    if (c) { c.code = null; c.seat = null; }
+    send(ws, { type: 'room_closed', reason: 'room_deleted' });
+  }
+  room.spectators.clear();
   // 部屋がなくなったので、残っているプレイヤーの紐付けも外す。
   // 外さないと、解散した部屋に「もう入っている」と扱われてしまう。
   for (const id of [room.host, room.guest]) {
@@ -356,6 +368,12 @@ function getRoomFor(client) {
 function detachClient(client) {
   const room = getRoomFor(client);
   if (!room) return;
+  // 観戦者の切断・退出は対局に影響しない。タイマーも勝敗も触らない。
+  if (client.seat === 'spectator') {
+    room.spectators.delete(client.ws);
+    client.code = null; client.seat = null;
+    return;
+  }
   const seat = client.seat;
   if (seat === 'host') room.hostWs = null;
   if (seat === 'guest') room.guestWs = null;
@@ -395,6 +413,12 @@ function detachClient(client) {
 function handleMessage(ws, client, msg) {
   if (typeof msg !== 'object' || msg === null || typeof msg.type !== 'string') {
     send(ws, { type: 'error', message: 'bad_message' });
+    return;
+  }
+  // 観戦者は見るだけ。着手・まった・投了・再戦・定型文・ルール・かいしは送れない。
+  // leave と list_playing だけは観戦中でも使える。
+  if (client.seat === 'spectator' && msg.type !== 'leave' && msg.type !== 'list_playing') {
+    send(ws, { type: 'error', message: 'spectator_not_allowed' });
     return;
   }
   switch (msg.type) {
@@ -446,6 +470,52 @@ function handleMessage(ws, client, msg) {
       if (room.state !== 'waiting') { send(ws, { type: 'error', message: 'game_already_started' }); return; }
       if (room.guest) { send(ws, { type: 'error', message: 'room_full' }); return; }
       joinRoom(ws, client, room);
+      return;
+    }
+    case 'spectate': {
+      // 観戦：対戦中の部屋に観戦者として入る。盤面の今の状態を送る。
+      if (client.code) { send(ws, { type: 'error', message: 'already_in_room' }); return; }
+      const code = String(msg.code || '');
+      const room = rooms.get(code);
+      if (!room) { send(ws, { type: 'error', message: 'room_not_found' }); return; }
+      if (room.state !== 'playing') { send(ws, { type: 'error', message: 'not_playing' }); return; }
+      room.spectators.add(ws);
+      client.code = room.code;
+      client.seat = 'spectator';
+      const counts = countStones(room.board);
+      send(ws, {
+        type: 'spectating',
+        code: room.code,
+        name: room.name,
+        board: room.board,
+        turn: room.turn,
+        turnSeat: colorSeat(room, room.turn),
+        lastMove: room.lastMove,
+        black: counts.black,
+        white: counts.white,
+        deadline: room.deadline,
+        timeLimit: room.rules.timeLimit,
+      });
+      // 対局者にも観戦者数が分かるよう、部屋の状態を送り直す
+      sendRoom(room);
+      log('spectate', room.code, 'spectators=' + room.spectators.size);
+      return;
+    }
+    case 'list_playing': {
+      // 対戦中の部屋の一覧。着手数 moveNo は (black+white)-4。
+      const list = [];
+      for (const room of rooms.values()) {
+        if (room.state !== 'playing') continue;
+        const counts = countStones(room.board);
+        list.push({
+          id: room.code,
+          name: room.name,
+          moveNo: counts.black + counts.white - 4,
+          black: counts.black,
+          white: counts.white,
+        });
+      }
+      send(ws, { type: 'playing_rooms', rooms: list });
       return;
     }
     case 'set_rules': {
@@ -553,8 +623,13 @@ function handleMessage(ws, client, msg) {
       return;
     }
     case 'leave': {
+      // 観戦者の退出は投了にならない。対局はそのまま続く。
+      if (client.seat === 'spectator') {
+        detachClient(client);
+        return;
+      }
       const room = getRoomFor(client);
-      if (!room) return;
+      if (!room) { client.code = null; client.seat = null; return; }
       if (room.state === 'playing') {
         // 対戦中の退出は投了と同じ扱い
         endGame(room, 'resign', otherSeat(client.seat));

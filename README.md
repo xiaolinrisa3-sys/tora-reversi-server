@@ -29,7 +29,9 @@ npm test
 
 `test/flow-test.js`（部屋作成→2人参加→かいし→着手→盤面の共有、投了、再戦）と
 `test/public-test.js`（公開部屋・クイックマッチ・一覧からの参加）と
-`test/disconnect-test.js`（部屋の有効期限、切断と再接続、猶予切れ、時間切れ）を実行します。
+`test/disconnect-test.js`（部屋の有効期限、切断と再接続、猶予切れ、時間切れ）と
+`test/undo-test.js`（まった）と
+`test/spectate-test.js`（オンライン観戦）を実行します。
 `disconnect-test.js` は自分でサーバーを子プロセスとして起動します（ポート 3101）。
 
 ## Render へのデプロイ（概要）
@@ -64,6 +66,8 @@ npm test
 | `{ type: 'resign' }` | 投了 |
 | `{ type: 'rematch' }` | 再戦希望。両方が押すと再戦 |
 | `{ type: 'phrase', text: 'よろしく！' }` | 定型文。4つだけ。自由文は受け付けない |
+| `{ type: 'spectate', code: '1234' }` | 観戦。対戦中の部屋に観戦者として入る。入れたら今の盤面（`spectating`）が送られる。対戦中の部屋だけ（待機中は `not_playing`）。観戦者は着手・まった・投了・再戦・定型文・ルール・かいしを送れない（`spectator_not_allowed`） |
+| `{ type: 'list_playing' }` | 対戦中の部屋の一覧を取る（`playing_rooms`）。観戦したい部屋を探すときに使う |
 | `{ type: 'reconnect', clientId, code }` | 切断後の再接続。**最初にもらった clientId を使うこと**。再接続の直後に `welcome` で新しい clientId が届くが、それは使わず、最初に保存したものを使い続けること |
 
 ### サーバー → クライアント
@@ -73,12 +77,14 @@ npm test
 | `{ type: 'welcome', clientId }` | 接続直後。clientId を端末に保存すること |
 | `{ type: 'created', code, name, isPrivate }` | 部屋ができた（4桁の番号・へやの名前・公開かプライベートか）。番号は公開部屋でも内部で持ち、再接続に使うが、画面には出さない |
 | `{ type: 'joined', code, name, isPrivate }` | 部屋に入れた |
-| `{ type: 'room', code, name, isPrivate, state, seats, connected, rules, ready, blackSeat }` | 部屋の状態（入室・ルール変更・退出のたびに両方へ送る） |
+| `{ type: 'room', code, name, isPrivate, state, seats, connected, rules, ready, blackSeat, spectators }` | 部屋の状態（入室・ルール変更・退出のたびに両方へ送る）。`spectators` は観戦者の数 |
 | `{ type: 'public_rooms', rooms: [{ id, name, timeLimit, first }] }` | 待機中の公開部屋の一覧。`id` は入るときに使うもの（表示はしない）。`first` は先手がホストかゲストか |
+| `{ type: 'playing_rooms', rooms: [{ id, name, moveNo, black, white }] }` | 対戦中の部屋の一覧。`moveNo` は着手数（＝石の合計−4）。観戦したい部屋を探すときに使う |
 | `{ type: 'rules', rules }` | ルールが決まった・変わった |
 | `{ type: 'ready_update', ready: ['host'] }` | かいしボタンを押した人の一覧 |
 | `{ type: 'start', board, turn, turnSeat, blackSeat, whiteSeat, black, white, timeLimit, deadline, undoLeft }` | 対局開始（board は64マスの配列。0=空き、1=黒、2=白）。`undoLeft` は `{ host: 3, guest: 3 }`（まったの残り回数） |
-| `{ type: 'board', board, turn, turnSeat, lastMove, black, white, deadline, timeLimit }` | 盤面全体（着手のたびに両方へ送る） |
+| `{ type: 'board', board, turn, turnSeat, lastMove, black, white, deadline, timeLimit }` | 盤面全体（着手のたびに両方へ送る）。観戦者にも同じものが送られる |
+| `{ type: 'spectating', code, name, board, turn, turnSeat, lastMove, black, white, deadline, timeLimit }` | 観戦が始まった（`spectate` への返事）。今の盤面が `board` と同じ形で入っている。着手・まった・パス・時間切れ・終局のたびに、観戦者へも `board` / `undo` / `pass` / `timeout` / `gameover` が送られる |
 | `{ type: 'undo', by, board, turn, turnSeat, lastMove, black, white, deadline, timeLimit, undoLeft }` | まったがあった（`by` はまったをした人）。盤面が戻り、番も戻る。`undoLeft` は両方の残り回数 |
 | `{ type: 'pass', by, turnSeat }` | パス（置ける場所がないとき自動） |
 | `{ type: 'timeout', by }` | 時間切れ（石を置かずに相手のターンになる） |
@@ -89,8 +95,8 @@ npm test
 | `{ type: 'opponent_disconnected', seat, graceMs }` | 相手が切れた（15秒の猶予あり） |
 | `{ type: 'opponent_reconnected', seat }` | 相手が戻ってきた |
 | `{ type: 'reconnected', ...部屋と盤面の状態 }` | 再接続が成功した（今の状態を全部送る） |
-| `{ type: 'room_closed', reason }` | 部屋がなくなった。reason は `expired`（10分経過）/ `host_left`（ホストが抜けた） |
-| `{ type: 'error', message }` | エラー。message は `room_not_found` / `room_full` / `illegal_move` / `not_your_turn` / `invalid_phrase` / `undo_not_available`（戻れる手がない） / `undo_exhausted`（まったを3回使い切った） など |
+| `{ type: 'room_closed', reason }` | 部屋がなくなった。reason は `expired`（10分経過）/ `host_left`（ホストが抜けた）/ `opponent_left`（終局後に相手が抜けた）/ `room_deleted`（観戦中に部屋がなくなった） |
+| `{ type: 'error', message }` | エラー。message は `room_not_found` / `room_full` / `illegal_move` / `not_your_turn` / `invalid_phrase` / `undo_not_available`（戻れる手がない） / `undo_exhausted`（まったを3回使い切った） / `spectator_not_allowed`（観戦者が対局の操作を送った） など |
 
 ## サーバーが決めること
 
