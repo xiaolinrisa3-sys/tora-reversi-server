@@ -17,7 +17,7 @@ const ROOM_TTL_MS = Number(process.env.ROOM_TTL_MS || 10 * 60 * 1000);
 // 再接続の猶予。既定15秒。
 const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS || 15 * 1000);
 const TIME_LIMITS = [30, 60, 90, 120];
-const PHRASES = ['よろしく！', 'ありがとう！', 'すごい！', 'もういちど！'];
+const PHRASES = ['よろしく！', 'ありがとう！', 'すごい！', 'もういちど！', 'がんばるね！', 'たのしいね！', 'おつかれさま！', 'また あそぼう！'];
 
 /* ===== リバーシのルール（サーバー側で独立して実装） ===== */
 const EMPTY = 0, BLACK = 1, WHITE = 2;
@@ -99,6 +99,8 @@ function roomSnapshot(room) {
     ready: Array.from(room.ready),
     blackSeat: room.blackSeat,
     spectators: room.spectators.size,
+    // 待機部屋の有効期限（クライアントが残り時間を表示する用）
+    expiresAt: room.createdAt + ROOM_TTL_MS,
   };
 }
 function sendRoom(room) {
@@ -145,7 +147,7 @@ function publicWaitingRooms() {
 /* 公開部屋の一覧（クライアントに見せる形）。id は部屋の内部番号で、表示はしない */
 function publicRoomList(list) {
   return list.map(function (room) {
-    return { id: room.code, name: room.name, timeLimit: room.rules.timeLimit, first: room.rules.first };
+    return { id: room.code, name: room.name, timeLimit: room.rules.timeLimit, first: room.rules.first, expiresAt: room.createdAt + ROOM_TTL_MS };
   });
 }
 
